@@ -1,21 +1,132 @@
-name: APK
-on: [push, workflow_dispatch]
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
 jobs:
-  build:
+  apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: unzip -o project.zip -d game
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: 8.7
-      - run: gradle assembleDebug
-        working-directory: game
-      - uses: actions/upload-artifact@v4
+          gradle-version: '8.9'
+          cache-disabled: true
+
+      - name: Создать Android-проект
+        run: |
+          A=android/app/src/main
+          mkdir -p $A/java/com/example/shturm $A/assets
+
+          # игра: HTML или ZIP с ним в корне репозитория
+          for z in *.zip; do [ -f "$z" ] && unzip -o -q "$z" -d game; done
+          HTML=$(ls ./*.html game/*.html 2>/dev/null | head -n1)
+          [ -n "$HTML" ] || { echo "::error::Не найден HTML-файл или ZIP с игрой"; exit 1; }
+          cp "$HTML" $A/assets/index.html
+
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'Shturm'
+          include ':app'
+          EOF
+
+          cat > android/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          EOF
+
+          cat > android/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.example.shturm'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.example.shturm'
+                  minSdk 24
+                  targetSdk 35
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > $A/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="Тактический штурм">
+                  <activity android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > $A/java/com/example/shturm/MainActivity.java <<'EOF'
+          package com.example.shturm;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.webkit.*;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  web = new WebView(this);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  web.setWebChromeClient(new WebChromeClient());
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          if (!"game.local".equals(r.getUrl().getHost())) return null;
+                          try {
+                              return new WebResourceResponse("text/html", "utf-8", getAssets().open("index.html"));
+                          } catch (java.io.IOException e) {
+                              return null;
+                          }
+                      }
+                  });
+                  setContentView(web);
+                  web.loadUrl("https://game.local/index.html");
+              }
+
+              @Override public void onWindowFocusChanged(boolean focus) {
+                  super.onWindowFocusChanged(focus);
+                  if (focus) web.setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+              }
+
+              @Override protected void onPause() { super.onPause(); web.onPause(); }
+              @Override protected void onResume() { super.onResume(); web.onResume(); }
+          }
+          EOF
+
+      - name: Собрать APK
+        run: gradle -p android assembleDebug
+
+      - uses: actions/upload-artifact@v7
         with:
           name: shturm-apk
-          path: game/app/build/outputs/apk/debug/app-debug.apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
